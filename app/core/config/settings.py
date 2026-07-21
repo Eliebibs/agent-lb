@@ -237,6 +237,27 @@ class Settings(BaseSettings):
     # selection after the reset instead of failing agent sessions with a 429.
     anthropic_pool_exhausted_wait_enabled: bool = True
     anthropic_pool_exhausted_wait_max_seconds: float = Field(default=21600.0, gt=0)
+    # Force-map inbound Anthropic model ids before routing and upstream
+    # dispatch, e.g. AGENT_LB_ANTHROPIC_MODEL_OVERRIDES='{"claude-opus-*":
+    # "claude-fable-5"}' pins every opus request to fable regardless of what
+    # the client asked for. Keys ending in "*" match by prefix (exact keys
+    # win); anything else covers new model ids (dated snapshots, future
+    # versions) without a config change. Applies to /v1/messages and
+    # count_tokens. Empty (default) disables. Deliberate per-client model
+    # choices not in the map pass through untouched.
+    anthropic_model_overrides: dict[str, str] = Field(default_factory=dict)
+
+    def resolve_anthropic_model_override(self, model: str) -> str | None:
+        overrides = self.anthropic_model_overrides
+        if not overrides:
+            return None
+        exact = overrides.get(model)
+        if exact:
+            return exact
+        for pattern, target in overrides.items():
+            if pattern.endswith("*") and model.startswith(pattern[:-1]):
+                return target
+        return None
     account_pulse_enabled: bool = True
     account_pulse_interval_seconds: int = Field(default=21600, gt=0)
     account_pulse_recovery_interval_seconds: int = Field(default=900, gt=0)

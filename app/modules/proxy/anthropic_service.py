@@ -192,6 +192,12 @@ class AnthropicProxyService:
         api_key: ApiKeyData | None = None,
         api_key_reservation: ApiKeyUsageReservationData | None = None,
     ) -> AnthropicProxyStream:
+        # Operator-configured model pinning (settings.anthropic_model_overrides):
+        # rewrite BEFORE provider/quota/sticky derivation and the upstream body
+        # dump so routing, logging, and dispatch all see the effective model.
+        _model_override = get_settings().resolve_anthropic_model_override(payload.model)
+        if _model_override:
+            payload.model = _model_override
         request_id = ensure_request_id(_request_id_from_headers(inbound_headers))
         started_at = time.monotonic()
         selected_account_ids: set[str] = set()
@@ -526,6 +532,10 @@ class AnthropicProxyService:
         *,
         model: str,
     ) -> AnthropicCountTokensResult:
+        _model_override = get_settings().resolve_anthropic_model_override(model)
+        if _model_override:
+            model = _model_override
+            body = {**body, "model": model}
         provider_name = _provider_name_for_model(model)
         # Token counting is quota-free upstream and account-agnostic, so any
         # active account may serve it: selection skips sticky affinity and uses
