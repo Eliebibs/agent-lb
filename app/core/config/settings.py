@@ -246,6 +246,20 @@ class Settings(BaseSettings):
     # count_tokens. Empty (default) disables. Deliberate per-client model
     # choices not in the map pass through untouched.
     anthropic_model_overrides: dict[str, str] = Field(default_factory=dict)
+    # Ordered, most-preferred-first Anthropic model-preference chain for
+    # quota-aware dynamic substitution, e.g.
+    # AGENT_LB_ANTHROPIC_MODEL_PREFERENCE='["claude-fable-5","claude-opus-4-8"]'
+    # prefers Fable but auto-falls back to Opus when Fable is exhausted
+    # pool-wide, and auto-upgrades back to Fable the moment it frees. When an
+    # inbound Anthropic model id is a member of this chain, the proxy
+    # re-resolves it per request to the highest-preference member that still has
+    # an eligible account pool-wide (live quota check), falling back to the
+    # terminal (last) member otherwise. Applied AFTER the static
+    # anthropic_model_overrides pin (static pins first, then preference
+    # re-resolves). Exact model-id membership only. Empty (default) disables —
+    # deliberate per-client model choices pass through untouched (zero behavior
+    # change). Parsed like anthropic_model_overrides (JSON from env, fail-fast).
+    anthropic_model_preference: list[str] = Field(default_factory=list)
 
     def resolve_anthropic_model_override(self, model: str) -> str | None:
         overrides = self.anthropic_model_overrides

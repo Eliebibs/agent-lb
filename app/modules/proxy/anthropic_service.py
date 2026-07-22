@@ -198,6 +198,17 @@ class AnthropicProxyService:
         _model_override = get_settings().resolve_anthropic_model_override(payload.model)
         if _model_override:
             payload.model = _model_override
+        # Quota-aware dynamic preference (settings.anthropic_model_preference):
+        # re-resolve to the top pool-eligible member per request, AFTER the
+        # static pin above (static pins first, then preference re-resolves) and
+        # still BEFORE provider/quota/sticky derivation below. Empty chain
+        # (default) returns the model unchanged — no eligibility probe.
+        payload.model = await self._resolve_preferred_model(
+            payload.model,
+            provider_name=_messages_provider_name(payload),
+            thinking=bool(payload.thinking),
+            fast_mode=_anthropic_fast_mode_requested(payload),
+        )
         request_id = ensure_request_id(_request_id_from_headers(inbound_headers))
         started_at = time.monotonic()
         selected_account_ids: set[str] = set()
@@ -536,6 +547,18 @@ class AnthropicProxyService:
         if _model_override:
             model = _model_override
             body = {**body, "model": model}
+        # Quota-aware dynamic preference, AFTER the static pin (as in
+        # stream_messages). Only rebuild the body when the model actually
+        # changes so the disabled path (empty chain) is a byte-for-byte no-op.
+        _preferred_model = await self._resolve_preferred_model(
+            model,
+            provider_name=_provider_name_for_model(model),
+            thinking=bool(body.get("thinking")),
+            fast_mode=_fast_mode_from_speed(body.get("speed")),
+        )
+        if _preferred_model != model:
+            model = _preferred_model
+            body = {**body, "model": model}
         provider_name = _provider_name_for_model(model)
         # Token counting is quota-free upstream and account-agnostic, so any
         # active account may serve it: selection skips sticky affinity and uses
@@ -747,6 +770,75 @@ class AnthropicProxyService:
             retry_at,
         )
         return message, retry_at
+
+    async def _resolve_preferred_model(
+        self,
+        model: str,
+        *,
+        provider_name: str,
+        thinking: bool,
+        fast_mode: bool,
+    ) -> str:
+        """Quota-aware dynamic model substitution, re-evaluated per request.
+
+        Rewrites an inbound Anthropic model to the highest-preference member of
+        the configured ``anthropic_model_preference`` chain that still has an
+        eligible account pool-wide, falling back to the terminal (last) member
+        when nothing preferred is available. For the canonical ``[fable, opus]``
+        chain this is exactly one eligibility check (Fable): eligible -> Fable
+        (keep Fable / upgrade Opus->Fable), exhausted -> Opus (downgrade
+        Fable->Opus / keep Opus).
+
+        Runs once and returns a concrete model id — it never re-enters
+        ``stream_messages``, so there is no recursion. Sits ABOVE the existing
+        account selection / paid-fallback / pool-exhausted-wait machinery, which
+        then routes the resolved model exactly as today.
+
+        Empty chain, a non-anthropic provider, or an inbound model outside the
+        chain -> passthrough with no eligibility probe (feature disabled / not
+        applicable).
+        """
+        chain = get_settings().anthropic_model_preference
+        if not chain or provider_name != ANTHROPIC_PROVIDER_NAME or model not in chain:
+            return model
+        # Most-preferred down to (but excluding) the terminal member: the first
+        # candidate with any eligible account pool-wide wins. Adds at most one
+        # eligibility read per non-terminal candidate (one for [fable, opus]);
+        # usage tables are 60s-cached local sqlite, so this stays cheap.
+        for candidate in chain[:-1]:
+            if await self._model_pool_eligible(
+                candidate,
+                provider_name=provider_name,
+                thinking=thinking,
+                fast_mode=fast_mode,
+            ):
+                return candidate
+        # Nothing preferred is available -> terminal fallback. A fully-dead pool
+        # is left to the existing pool-exhausted-wait / 429 path, unchanged.
+        terminal = chain[-1]
+        logger.warning(
+            "Anthropic model preference exhausted; serving terminal fallback %s for inbound %s",
+            terminal,
+            model,
+        )
+        return terminal
+
+    async def _model_pool_eligible(
+        self,
+        candidate: str,
+        *,
+        provider_name: str,
+        thinking: bool,
+        fast_mode: bool,
+    ) -> bool:
+        # Eligibility is quota_key + model: the Fable-scoped-weekly gate inside
+        # _provider_quota_eligibility keys off ``model=candidate``, so it MUST be
+        # passed. The base quota key is model-independent for non-haiku traffic
+        # (fable and opus share anthropic_top / anthropic_top_thinking); the
+        # fable-vs-opus distinction is applied entirely via the model param.
+        quota_key = _anthropic_messages_quota_key_for(candidate, thinking=thinking, fast_mode=fast_mode)
+        eligibility = await self._provider_quota_eligibility(provider_name, quota_key, model=candidate)
+        return bool(eligibility.account_ids)
 
     async def _provider_quota_eligibility(
         self,
@@ -1248,13 +1340,27 @@ def _request_id_from_headers(headers: Mapping[str, str]) -> str | None:
     return headers.get("x-request-id") or headers.get("request-id")
 
 
-def _anthropic_quota_key(payload: AnthropicMessageRequest) -> str:
-    model = payload.model.lower()
-    if "haiku" in model:
+def _anthropic_messages_quota_key_for(model: str, *, thinking: bool, fast_mode: bool) -> str:
+    """Anthropic messages routing quota key for a model + request flags.
+
+    Single source for both the live request (`_messages_quota_key`) and the
+    quota-aware preference resolver, which probes a hypothetical candidate
+    model. Fast-mode is the top gate (its own dedicated key), then haiku maps to
+    the standard tier, then thinking selects the thinking top key.
+    """
+    if fast_mode:
+        return _ANTHROPIC_FAST_QUOTA_KEY
+    if "haiku" in model.lower():
         return "anthropic_standard"
-    if payload.thinking:
+    if thinking:
         return "anthropic_top_thinking"
     return "anthropic_top"
+
+
+def _anthropic_quota_key(payload: AnthropicMessageRequest) -> str:
+    # Base (non-fast) messages key: the affinity family excludes fast-mode, so
+    # this deliberately passes fast_mode=False.
+    return _anthropic_messages_quota_key_for(payload.model, thinking=bool(payload.thinking), fast_mode=False)
 
 
 def _is_fable_model(model: str | None) -> bool:
@@ -1287,9 +1393,11 @@ def _upstream_base_url(provider_name: str) -> str:
 def _messages_quota_key(payload: AnthropicMessageRequest, *, provider_name: str) -> str:
     if provider_name == GLM_PROVIDER_NAME:
         return "glm_coding_thinking" if payload.thinking else "glm_coding"
-    if _anthropic_fast_mode_requested(payload):
-        return _ANTHROPIC_FAST_QUOTA_KEY
-    return _anthropic_quota_key(payload)
+    return _anthropic_messages_quota_key_for(
+        payload.model,
+        thinking=bool(payload.thinking),
+        fast_mode=_anthropic_fast_mode_requested(payload),
+    )
 
 
 def _messages_affinity_quota_key(payload: AnthropicMessageRequest, *, provider_name: str) -> str:
@@ -1303,9 +1411,12 @@ def _messages_affinity_quota_key(payload: AnthropicMessageRequest, *, provider_n
     return f"{base}_fable" if _is_fable_model(payload.model) else base
 
 
-def _anthropic_fast_mode_requested(payload: AnthropicMessageRequest) -> bool:
-    speed = payload.speed
+def _fast_mode_from_speed(speed: object) -> bool:
     return isinstance(speed, str) and speed.strip().lower() == "fast"
+
+
+def _anthropic_fast_mode_requested(payload: AnthropicMessageRequest) -> bool:
+    return _fast_mode_from_speed(payload.speed)
 
 
 def _messages_sticky_key(
