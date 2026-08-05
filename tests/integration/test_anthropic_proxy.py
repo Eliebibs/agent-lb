@@ -3389,7 +3389,8 @@ async def test_pool_exhausted_streaming_request_waits_for_reset_and_serves(async
         reset_at=reset_at,
     )
 
-    fake_now = {"value": 1_000_000.0}
+    # Same time base as reset_at above: the hold predicate compares the two.
+    fake_now = {"value": float(int(utcnow().replace(tzinfo=timezone.utc).timestamp()))}
     sleep_calls: list[float] = []
 
     def fake_clock() -> float:
@@ -3455,14 +3456,24 @@ async def test_pool_exhausted_wait_cap_expiry_emits_structured_rate_limit_error(
         access_token="anthropic-access-capped",
         email="capped@example.com",
     )
-    reset_at = int((utcnow() + timedelta(hours=3)).replace(tzinfo=timezone.utc).timestamp())
+    # Each reset is individually reachable inside the budget -- an unreachable
+    # one is refused outright now (see the fail-fast test below) -- but the pool
+    # re-blocks every time the stream wakes, so the budget is what finally runs
+    # out. That is the only way to reach the cap-out path.
+    monkeypatch.setenv("AGENT_LB_ANTHROPIC_POOL_EXHAUSTED_WAIT_MAX_SECONDS", "900")
+    from app.core.config.settings import get_settings as _get_settings
+
+    _get_settings.cache_clear()
+
+    reset_at = int((utcnow() + timedelta(minutes=5)).replace(tzinfo=timezone.utc).timestamp())
     await _insert_quota_cooldown(
         account_id="anthropic-capped",
         quota_key="anthropic_top_thinking",
         reset_at=reset_at,
     )
 
-    fake_now = {"value": 2_000_000.0}
+    # Same time base as reset_at above: the hold predicate compares the two.
+    fake_now = {"value": float(int(utcnow().replace(tzinfo=timezone.utc).timestamp()))}
     sleep_calls: list[float] = []
 
     def fake_clock() -> float:
@@ -3471,6 +3482,15 @@ async def test_pool_exhausted_wait_cap_expiry_emits_structured_rate_limit_error(
     async def fake_sleep(delay: float) -> None:
         sleep_calls.append(delay)
         fake_now["value"] += delay
+        # The window resets, and the account is immediately capped again with a
+        # fresh near-term reset -- the pool never actually frees up.
+        async with SessionLocal() as session:
+            result = await session.execute(
+                select(AdditionalUsageHistory).where(AdditionalUsageHistory.account_id == "anthropic-capped")
+            )
+            for row in result.scalars():
+                row.reset_at = int(fake_now["value"]) + 300
+            await session.commit()
 
     monkeypatch.setattr(anthropic_proxy_module, "_POOL_WAIT_CLOCK", fake_clock)
     monkeypatch.setattr(anthropic_proxy_module, "_POOL_WAIT_SLEEP", fake_sleep)
@@ -3527,6 +3547,54 @@ async def test_pool_exhausted_wait_disabled_returns_immediate_envelope(async_cli
     )
 
     assert response.status_code == 429
+    body = response.json()
+    assert body["error"]["type"] == "rate_limit_error"
+    assert response.headers["anthropic-ratelimit-unified-reset"] == str(reset_at)
+
+
+@pytest.mark.asyncio
+async def test_pool_exhausted_unreachable_reset_fails_fast(async_client, monkeypatch):
+    """A reset beyond the hold budget errors immediately instead of hanging.
+
+    Regression (2026-08-04): every pooled account was weekly-capped until the
+    following Friday, ~2.6 days out, while the hold budget is 6h. The stream was
+    held open and polled every 5 minutes, so the client sat on an open, silent
+    connection and the user's messages looked like they had never been sent.
+    """
+    await _insert_account(
+        account_id="anthropic-unreachable",
+        provider="anthropic",
+        access_token="anthropic-access-unreachable",
+        email="unreachable@example.com",
+    )
+    reset_at = int((utcnow() + timedelta(days=3)).replace(tzinfo=timezone.utc).timestamp())
+    await _insert_quota_cooldown(
+        account_id="anthropic-unreachable",
+        quota_key="anthropic_top_thinking",
+        reset_at=reset_at,
+    )
+
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr(anthropic_proxy_module, "_POOL_WAIT_SLEEP", fake_sleep)
+
+    response = await async_client.post(
+        "/v1/messages",
+        json={
+            "model": "claude-fable-5",
+            "max_tokens": 32,
+            "stream": True,
+            "messages": [{"role": "user", "content": "hello"}],
+            "thinking": {"type": "adaptive"},
+        },
+        headers={"anthropic-beta": "oauth-2025-04-20"},
+    )
+
+    assert response.status_code == 429
+    assert not sleep_calls, "an unreachable reset must not hold the stream at all"
     body = response.json()
     assert body["error"]["type"] == "rate_limit_error"
     assert response.headers["anthropic-ratelimit-unified-reset"] == str(reset_at)

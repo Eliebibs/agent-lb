@@ -231,6 +231,11 @@ class AnthropicProxyService:
         )
         first_account: Account | None
         initial_wait_error: AnthropicProxyError | None = None
+        # Hoisted above the first selection so the initial failure and every
+        # in-body retry are judged against one budget, by one predicate.
+        wait_deadline = (
+            _POOL_WAIT_CLOCK() + get_settings().anthropic_pool_exhausted_wait_max_seconds if wait_enabled else None
+        )
         try:
             first_account = await self._select_account(
                 payload.model,
@@ -240,10 +245,10 @@ class AnthropicProxyService:
                 quota_key=quota_key,
             )
         except AnthropicProxyError as exc:
-            if not wait_enabled or exc.retry_at is None:
+            if not _pool_wait_should_hold(exc, wait_enabled=wait_enabled, deadline=wait_deadline):
                 raise
-            # Pool-wide exhaustion with a known reset: hold the stream open in
-            # body() (keepalives flow at the route) instead of killing the
+            # Pool-wide exhaustion with a reachable reset: hold the stream open
+            # in body() (keepalives flow at the route) instead of killing the
             # agent session with a 429.
             first_account = None
             initial_wait_error = exc
@@ -256,9 +261,6 @@ class AnthropicProxyService:
             last_error_status: int | None = None
             last_error_message: str | None = None
             streamed_bytes = False
-            wait_deadline = (
-                _POOL_WAIT_CLOCK() + get_settings().anthropic_pool_exhausted_wait_max_seconds if wait_enabled else None
-            )
             account_override = first_account
             pending_wait_error = initial_wait_error
             while True:
@@ -1741,7 +1743,15 @@ def _pool_wait_should_hold(
     # for; selection failures without reset timing are not reset-recoverable.
     if exc.retry_at is None:
         return False
-    return _POOL_WAIT_CLOCK() < deadline
+    if _POOL_WAIT_CLOCK() >= deadline:
+        return False
+    # A reset landing after the hold budget expires is unreachable: holding
+    # would burn the entire budget and then raise the identical error, with the
+    # client staring at an open, silent stream the whole time (observed
+    # 2026-08-04: every account weekly-capped until Friday, so agent sessions
+    # hung for hours with no error and messages looked like they never sent).
+    # Fail fast instead so the 429 and its reset timestamp reach the client.
+    return float(exc.retry_at) <= deadline
 
 
 async def _hold_for_pool_reset(error: AnthropicProxyError, *, deadline: float | None) -> None:

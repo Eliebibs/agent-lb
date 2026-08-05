@@ -388,17 +388,33 @@ def test_pool_wait_delay_clamps_to_poll_bounds_and_remaining(monkeypatch: pytest
 
 def test_pool_wait_should_hold_requires_reset_and_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(anthropic_service_module, "_POOL_WAIT_CLOCK", lambda: 100.0)
-    error_with_reset = AnthropicProxyError(429, "cooling", retry_at=1_000)
+    reachable_reset = AnthropicProxyError(429, "cooling", retry_at=150)
     error_without_reset = AnthropicProxyError(503, "no accounts")
 
-    assert anthropic_service_module._pool_wait_should_hold(error_with_reset, wait_enabled=True, deadline=200.0) is True
+    assert anthropic_service_module._pool_wait_should_hold(reachable_reset, wait_enabled=True, deadline=200.0) is True
     assert (
         anthropic_service_module._pool_wait_should_hold(error_without_reset, wait_enabled=True, deadline=200.0) is False
     )
-    assert (
-        anthropic_service_module._pool_wait_should_hold(error_with_reset, wait_enabled=False, deadline=200.0) is False
-    )
-    assert anthropic_service_module._pool_wait_should_hold(error_with_reset, wait_enabled=True, deadline=50.0) is False
+    assert anthropic_service_module._pool_wait_should_hold(reachable_reset, wait_enabled=False, deadline=200.0) is False
+    # Budget already spent.
+    assert anthropic_service_module._pool_wait_should_hold(reachable_reset, wait_enabled=True, deadline=50.0) is False
+
+
+def test_pool_wait_does_not_hold_for_unreachable_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reset past the hold budget must fail fast, not burn the budget in silence.
+
+    Regression: on 2026-08-04 every pooled account was weekly-capped until the
+    following Friday, so retry_at sat ~2.6 days out while the budget was 6h.
+    The stream was held open, polling every 5 minutes, and the client never saw
+    an error -- agent sessions looked like the message had never been sent.
+    """
+    monkeypatch.setattr(anthropic_service_module, "_POOL_WAIT_CLOCK", lambda: 100.0)
+    unreachable = AnthropicProxyError(429, "cooling", retry_at=1_000)
+
+    assert anthropic_service_module._pool_wait_should_hold(unreachable, wait_enabled=True, deadline=200.0) is False
+    # Exactly at the deadline is still reachable.
+    boundary = AnthropicProxyError(429, "cooling", retry_at=200)
+    assert anthropic_service_module._pool_wait_should_hold(boundary, wait_enabled=True, deadline=200.0) is True
 
 
 def test_overloaded_backoff_progression_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
