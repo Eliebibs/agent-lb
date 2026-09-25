@@ -93,6 +93,12 @@ def test_anthropic_usage_maps_disabled_extra_usage_without_fabricated_balance() 
     assert usage.credits.balance is None
 
 
+@pytest.mark.parametrize("extra_usage", [{}, {"is_enabled": None}])
+def test_unknown_extra_usage_does_not_claim_billing_is_disabled(extra_usage) -> None:
+    payload = AnthropicOAuthUsagePayload.model_validate({"extra_usage": extra_usage})
+    assert _usage_payload_from_anthropic(payload).credits is None
+
+
 def test_anthropic_usage_extracts_fable_scoped_weekly_limit() -> None:
     # Real captured api/oauth/usage payload shape (2026-07-02).
     payload = AnthropicOAuthUsagePayload.model_validate(

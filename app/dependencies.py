@@ -270,6 +270,14 @@ def get_anthropic_proxy_context(request: Request) -> AnthropicProxyContext:
     return AnthropicProxyContext(service=service)
 
 
+def get_subscription_proxy_context(request: Request) -> AnthropicProxyContext:
+    service = getattr(request.app.state, "subscription_proxy_service", None)
+    if not isinstance(service, AnthropicProxyService):
+        service = AnthropicProxyService(repo_factory=_proxy_repo_context, subscription_only=True)
+        request.app.state.subscription_proxy_service = service
+    return AnthropicProxyContext(service=service)
+
+
 def get_anthropic_proxy_service_for_app(app: FastAPI) -> AnthropicProxyService:
     state = app.state
     service = getattr(state, "anthropic_proxy_service", None)

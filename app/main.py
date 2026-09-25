@@ -59,6 +59,7 @@ from app.modules.firewall import api as firewall_api
 from app.modules.health import api as health_api
 from app.modules.oauth import api as oauth_api
 from app.modules.proxy import api as proxy_api
+from app.modules.proxy import subscription_api
 from app.modules.proxy.durable_bridge_repository import missing_durable_bridge_tables
 from app.modules.proxy.rate_limit_cache import get_rate_limit_headers_cache
 from app.modules.proxy.ring_membership import (
@@ -420,6 +421,7 @@ def create_app() -> FastAPI:
     app.include_router(proxy_api.ws_router)
     app.include_router(proxy_api.wham_router)
     app.include_router(proxy_api.v1_router)
+    app.include_router(subscription_api.router)
     app.include_router(proxy_api.v1_ws_router)
     app.include_router(proxy_api.transcribe_router)
     app.include_router(proxy_api.files_router)

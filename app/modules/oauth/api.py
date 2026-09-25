@@ -14,6 +14,7 @@ from app.dependencies import OauthContext, get_oauth_context
 from app.modules.oauth.schemas import (
     ManualCallbackRequest,
     ManualCallbackResponse,
+    OauthCancelRequest,
     OauthCompleteRequest,
     OauthCompleteResponse,
     OauthStartRequest,
@@ -88,6 +89,15 @@ async def complete_oauth(
             status_code=501,
             content=dashboard_error("not_implemented", "OAuth complete is not implemented"),
         )
+
+
+@router.post("/cancel", response_model=OauthCompleteResponse)
+async def cancel_oauth(
+    request: OauthCancelRequest,
+    context: OauthContext = Depends(get_oauth_context),
+) -> OauthCompleteResponse:
+    _require_oauth_owner()
+    return await context.service.cancel_oauth(request.flow_id)
 
 
 @router.post("/manual-callback", response_model=ManualCallbackResponse)

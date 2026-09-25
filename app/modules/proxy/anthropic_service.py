@@ -35,11 +35,17 @@ from app.modules.api_keys.service import ApiKeyData, ApiKeysService, ApiKeyUsage
 from app.modules.proxy._service.support import _request_log_useragent_fields
 from app.modules.proxy.load_balancer import LoadBalancer, selectable_accounts
 from app.modules.proxy.repo_bundle import ProxyRepoFactory
+from app.modules.proxy.subscription_policy import (
+    subscription_eligible_ids,
+    validate_oauth_credentials,
+    validate_subscription_model,
+)
 
 logger = logging.getLogger(__name__)
 
 _STREAM_CHUNK_SIZE = 8192
 _MAX_SELECTION_ATTEMPTS = 4
+_MAX_SUBSCRIPTION_SELECTION_ATTEMPTS = 32
 _ANTHROPIC_COOLDOWN_WINDOW = "primary"
 _ANTHROPIC_COOLDOWN_FEATURE = "anthropic_messages"
 _ANTHROPIC_DEFAULT_COOLDOWN_SECONDS = 60
@@ -179,8 +185,9 @@ class AnthropicProxyError(Exception):
 
 
 class AnthropicProxyService:
-    def __init__(self, repo_factory: ProxyRepoFactory) -> None:
+    def __init__(self, repo_factory: ProxyRepoFactory, *, subscription_only: bool = False) -> None:
         self._repo_factory = repo_factory
+        self._subscription_only = subscription_only
         self._load_balancer = LoadBalancer(repo_factory)
         self._encryptor = TokenEncryptor()
 
@@ -209,6 +216,8 @@ class AnthropicProxyService:
             thinking=bool(payload.thinking),
             fast_mode=_anthropic_fast_mode_requested(payload),
         )
+        if self._subscription_only:
+            validate_subscription_model(payload.model)
         request_id = ensure_request_id(_request_id_from_headers(inbound_headers))
         started_at = time.monotonic()
         selected_account_ids: set[str] = set()
@@ -273,7 +282,10 @@ class AnthropicProxyService:
                 try:
                     # _MAX_SELECTION_ATTEMPTS bounds one wake; every hold
                     # re-arms the full budget once the pool may have reset.
-                    for attempt in range(_MAX_SELECTION_ATTEMPTS):
+                    max_attempts = (
+                        _MAX_SUBSCRIPTION_SELECTION_ATTEMPTS if self._subscription_only else _MAX_SELECTION_ATTEMPTS
+                    )
+                    for attempt in range(max_attempts):
                         if attempt == 0 and account_override is not None:
                             account = account_override
                             account_override = None
@@ -290,7 +302,9 @@ class AnthropicProxyService:
                         try:
                             access_token = await self._fresh_access_token(account)
                         except AnthropicProxyError as exc:
-                            if exc.status_code != 401 or not classify_refresh_error(exc.code):
+                            if exc.status_code != 401 or (
+                                not self._subscription_only and not classify_refresh_error(exc.code)
+                            ):
                                 raise
                             await self._persist_request_log(
                                 account=account,
@@ -392,7 +406,7 @@ class AnthropicProxyService:
                                     )
                                     last_error_status = resp.status
                                     last_error_message = error_message
-                                    if attempt + 1 < _MAX_SELECTION_ATTEMPTS:
+                                    if attempt + 1 < max_attempts:
                                         await _OVERLOADED_RETRY_SLEEP(_overloaded_backoff_seconds(attempt))
                                     continue
                                 if resp.status >= 400:
@@ -500,6 +514,11 @@ class AnthropicProxyService:
                     raise
 
                 message = last_error_message or f"No available {_provider_label(provider_name)} accounts"
+                if self._subscription_only and last_error_status in {401, 403}:
+                    raise AnthropicProxyError(
+                        403, "Claude subscriptions could not authenticate. Run /login in Sage Control to reconnect. "
+                        "API billing is disabled.", code="subscription_login_required",
+                    )
                 # Upstream 429s above recorded cooldowns, so eligibility now knows the
                 # earliest reset; surface it so clients can schedule a retry.
                 eligibility = await self._provider_quota_eligibility(provider_name, quota_key)
@@ -562,6 +581,9 @@ class AnthropicProxyService:
             model = _preferred_model
             body = {**body, "model": model}
         provider_name = _provider_name_for_model(model)
+        if self._subscription_only:
+            validate_subscription_model(model)
+            return await self._count_subscription_tokens(body, inbound_headers, model=model)
         # Token counting is quota-free upstream and account-agnostic, so any
         # active account may serve it: selection skips sticky affinity and uses
         # a dedicated quota key that never records cooldowns, keeping message
@@ -594,6 +616,42 @@ class AnthropicProxyService:
                 f"{_provider_label(provider_name)} count_tokens upstream request failed: {exc}",
                 code="upstream_error",
             ) from exc
+
+    async def _count_subscription_tokens(
+        self, body: Mapping[str, Any], inbound_headers: Mapping[str, str], *, model: str,
+    ) -> AnthropicCountTokensResult:
+        excluded: set[str] = set()
+        for _ in range(_MAX_SUBSCRIPTION_SELECTION_ATTEMPTS):
+            account = await self._select_account(
+                model, provider_name=ANTHROPIC_PROVIDER_NAME, exclude_account_ids=excluded,
+                sticky_key=None, quota_key=_count_tokens_quota_key(ANTHROPIC_PROVIDER_NAME),
+            )
+            excluded.add(account.id)
+            try:
+                token = await self._fresh_access_token(account)
+            except AnthropicProxyError as exc:
+                if exc.status_code == 401:
+                    continue
+                raise
+            headers = _build_anthropic_headers(inbound_headers, token)
+            try:
+                async with lease_http_session() as session:
+                    async with self._open_count_tokens_response(
+                        session, provider_name=ANTHROPIC_PROVIDER_NAME, headers=headers, json_body=body,
+                    ) as resp:
+                        raw = await resp.read()
+                        if resp.status in {401, 403}:
+                            continue
+                        return AnthropicCountTokensResult(
+                            status_code=resp.status, body=raw,
+                            media_type=resp.headers.get("content-type") or "application/json",
+                        )
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                raise AnthropicProxyError(502, "Claude token counting failed.", code="upstream_error") from exc
+        raise AnthropicProxyError(
+            403, "Claude subscription authentication failed. Run /login in Sage Control to reconnect an account.",
+            code="subscription_login_required",
+        )
 
     def _open_upstream_response(
         self,
@@ -637,6 +695,14 @@ class AnthropicProxyService:
         quota_key: str,
     ) -> Account:
         eligibility = await self._provider_quota_eligibility(provider_name, quota_key, model=model)
+        if self._subscription_only and not eligibility.account_ids and eligibility.blocked_count == 0:
+            raise AnthropicProxyError(
+                403,
+                "No safe Claude subscription is available. Run /login in Sage Control to connect or renew "
+                "a subscription. Claude Extra usage must be disabled and usage recently verified. "
+                "API billing is disabled.",
+                code="subscription_login_required",
+            )
         if not eligibility.account_ids and eligibility.blocked_count > 0:
             reset_suffix = (
                 f" Reset at {datetime.fromtimestamp(eligibility.next_reset_at).isoformat()}."
@@ -674,6 +740,11 @@ class AnthropicProxyService:
             headroom_reallocate=headroom_reallocate,
         )
         if selection.account is None:
+            if self._subscription_only and exclude_account_ids:
+                raise AnthropicProxyError(
+                    403, "Claude subscriptions could not authenticate. Run /login in Sage Control to reconnect. "
+                    "API billing is disabled.", code="subscription_login_required",
+                )
             message, retry_at = await self._selection_failure_details(
                 model=model,
                 quota_key=quota_key,
@@ -869,6 +940,12 @@ class AnthropicProxyService:
             # as "remaining candidates" produces misleading diagnostics and
             # masks the real "all usable accounts are cooling down" state.
             account_ids = [account.id for account in selectable_accounts(provider_accounts)]
+            if self._subscription_only:
+                usage = await repos.usage.latest_by_account(window="primary", account_ids=account_ids)
+                account_ids = subscription_eligible_ids(
+                    provider_accounts, account_ids, usage, self._encryptor,
+                    require_disabled_extra_usage=quota_key != _count_tokens_quota_key(provider_name),
+                )
             request_quota_latest = await repos.additional_usage.latest_by_account(
                 quota_key,
                 _ANTHROPIC_COOLDOWN_WINDOW,
@@ -1085,7 +1162,12 @@ class AnthropicProxyService:
             account_id in primary_exhaustion for account_id in model_scope_account_ids
         )
         paid_fallback_account_ids: frozenset[str] = frozenset()
-        if not eligible_account_ids and pool_primary_exhausted and settings.anthropic_route_to_extra_usage:
+        if (
+            not self._subscription_only
+            and not eligible_account_ids
+            and pool_primary_exhausted
+            and settings.anthropic_route_to_extra_usage
+        ):
             # Opt-in last resort: only pool-wide primary-window exhaustion can
             # authorize paid traffic. A healthy-primary account blocked by a
             # model/quota cooldown must not cause another account to spend
@@ -1233,8 +1315,12 @@ class AnthropicProxyService:
                 latest = await repos.accounts.get_by_id(account.id)
                 if latest is None:
                     raise AnthropicProxyError(503, "Selected Anthropic account no longer exists")
+                if self._subscription_only:
+                    validate_oauth_credentials(latest, self._encryptor)
                 manager = AuthManager(repos.accounts)
                 fresh = await manager.ensure_fresh(latest)
+                if self._subscription_only:
+                    validate_oauth_credentials(fresh, self._encryptor)
                 return self._encryptor.decrypt(fresh.access_token_encrypted)
         except RefreshError as exc:
             if exc.is_permanent or classify_refresh_error(exc.code):

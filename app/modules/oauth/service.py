@@ -50,12 +50,13 @@ from app.modules.oauth.schemas import (
     OauthStartResponse,
     OauthStatusResponse,
 )
+from app.modules.oauth.subscription_usage import SubscriptionRoutingStatus, refresh_subscription_login_usage
 from app.modules.proxy.account_cache import get_account_selection_cache
 
 _async_sleep = asyncio.sleep
 logger = logging.getLogger(__name__)
 _SUCCESS_TEMPLATE = Path(__file__).resolve().parent / "templates" / "oauth_success.html"
-_TERMINAL_OAUTH_STATUSES = {"error", "success"}
+_TERMINAL_OAUTH_STATUSES = {"error", "success", "cancelled"}
 _MAX_RETAINED_TERMINAL_OAUTH_FLOWS = 16
 _PENDING_BROWSER_OAUTH_FLOW_TTL_SECONDS = 15 * 60
 _ACCOUNT_IDENTITY_CONFLICT_MESSAGE = (
@@ -82,6 +83,10 @@ class OAuthState:
     status: str = "pending"
     method: str | None = None
     provider: str = OPENAI_PROVIDER_NAME
+    subscription_only: bool = False
+    account_id: str | None = None
+    email: str | None = None
+    routing_status: SubscriptionRoutingStatus | None = None
     error_message: str | None = None
     state_token: str | None = None
     code_verifier: str | None = None
@@ -140,6 +145,10 @@ class OAuthStateStore:
             status=flow.status,
             method=flow.method,
             provider=flow.provider,
+            subscription_only=flow.subscription_only,
+            account_id=flow.account_id,
+            email=flow.email,
+            routing_status=flow.routing_status,
             error_message=flow.error_message,
             state_token=flow.state_token,
             code_verifier=flow.code_verifier,
@@ -289,6 +298,8 @@ class OauthService:
             provider = get_provider(request.provider)
         except ProviderLookupError as exc:
             raise OAuthError("unsupported_provider", str(exc), 400) from exc
+        if request.subscription_only and provider.name != ANTHROPIC_PROVIDER_NAME:
+            raise OAuthError("unsupported_provider_flow", "Subscription-only login requires Claude.", 400)
         if not force_method:
             accounts = await self._accounts_repo.list_accounts()
             has_openai_account = any(
@@ -318,7 +329,7 @@ class OauthService:
         try:
             if provider.name == OPENAI_PROVIDER_NAME:
                 return await self._start_browser_flow()
-            return await self._start_browser_flow(provider.name)
+            return await self._start_browser_flow(provider.name, subscription_only=request.subscription_only)
         except OSError:
             if provider.name != OPENAI_PROVIDER_NAME:
                 raise
@@ -330,7 +341,10 @@ class OauthService:
             if state is None:
                 state = self._store.state if flow_id is None else OAuthState(status="pending")
             status = state.status if state.status != "idle" else "pending"
-            return OauthStatusResponse(status=status, error_message=state.error_message)
+            return OauthStatusResponse(
+                status=status, error_message=state.error_message, account_id=state.account_id, email=state.email,
+                routing_status=state.routing_status,
+            )
 
     async def complete_oauth(self, request: OauthCompleteRequest | None = None) -> OauthCompleteResponse:
         payload = request or OauthCompleteRequest()
@@ -346,7 +360,10 @@ class OauthService:
             if flow is not None:
                 self._store.set_latest_flow_locked(flow)
             if state.status == "success":
-                return OauthCompleteResponse(status="success")
+                return OauthCompleteResponse(
+                    status="success", account_id=state.account_id, email=state.email,
+                    routing_status=state.routing_status,
+                )
             if state.method != "device":
                 return OauthCompleteResponse(status="pending")
             if not self._ensure_device_poll_task_locked(state):
@@ -362,7 +379,46 @@ class OauthService:
                 return OauthCompleteResponse(status="error")
             return OauthCompleteResponse(status="pending")
 
-    async def _start_browser_flow(self, provider_name: str = OPENAI_PROVIDER_NAME) -> OauthStartResponse:
+    async def cancel_oauth(self, flow_id: str) -> OauthCompleteResponse:
+        async with self._store.lock:
+            flow = self._store.get_flow_locked(flow_id)
+            if flow is None:
+                return OauthCompleteResponse(status="cancelled")
+            if flow.status == "success":
+                return OauthCompleteResponse(
+                    status="success", account_id=flow.account_id, email=flow.email, routing_status=flow.routing_status,
+                )
+            if flow.state_token:
+                self._store._state_token_index.pop(flow.state_token, None)
+            flow.state_token = None
+            flow.code_verifier = None
+            if flow.poll_task and not flow.poll_task.done():
+                flow.poll_task.cancel()
+            self._store.set_flow_status_locked(flow, status="cancelled", error_message=None)
+        await self._stop_callback_server_if_idle()
+        return OauthCompleteResponse(status="cancelled")
+
+    async def _persist_browser_flow(self, flow: OAuthState, tokens: OAuthTokens) -> None:
+        # Token exchange runs outside the lock so cancellation can win while
+        # the provider is slow. Persistence and cancellation serialize here.
+        async with self._store.lock:
+            if flow.status == "cancelled":
+                raise OAuthError("oauth_cancelled", "Login was cancelled.", 409)
+            if flow.status == "success":
+                return
+            saved = await self._persist_tokens(tokens, provider_name=flow.provider)
+            if flow.subscription_only:
+                flow.account_id, flow.email = saved
+                try:
+                    flow.routing_status = await asyncio.wait_for(refresh_subscription_login_usage(saved[0]), timeout=5)
+                except Exception as exc:
+                    logger.warning("Subscription usage verification failed exception_type=%s", type(exc).__name__)
+                    flow.routing_status = "usage_unverified"
+            self._store.set_flow_status_locked(flow, status="success", error_message=None)
+
+    async def _start_browser_flow(
+        self, provider_name: str = OPENAI_PROVIDER_NAME, *, subscription_only: bool = False,
+    ) -> OauthStartResponse:
         await self._wait_for_callback_server_stop()
 
         flow_id = secrets.token_urlsafe(12)
@@ -371,14 +427,21 @@ class OauthService:
         state_token = secrets.token_urlsafe(32 if provider.name == ANTHROPIC_PROVIDER_NAME else 16)
         oauth_config = provider.oauth_config()
         if provider.name == ANTHROPIC_PROVIDER_NAME:
+            # A subscription login must never offer Console authorization or
+            # permission to mint API keys, even with operator OAuth overrides.
+            subscription_scope = (
+                "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+            )
             authorization_url = build_anthropic_authorization_url(
                 state=state_token,
                 code_challenge=code_challenge,
-                authorize_url=oauth_config.authorize_url,
+                authorize_url=(
+                    "https://claude.com/cai/oauth/authorize" if subscription_only else oauth_config.authorize_url
+                ),
                 client_id=oauth_config.client_id,
                 redirect_uri=oauth_config.redirect_uri,
-                scope=oauth_config.scope,
-                extra_params=oauth_config.authorization_extra_params,
+                scope=subscription_scope if subscription_only else oauth_config.scope,
+                extra_params=None if subscription_only else oauth_config.authorization_extra_params,
             )
         else:
             authorization_url = build_authorization_url(
@@ -401,6 +464,7 @@ class OauthService:
                     status="pending",
                     method="browser",
                     provider=provider.name,
+                    subscription_only=subscription_only,
                     state_token=state_token,
                     code_verifier=code_verifier,
                     expires_at=time.time() + _PENDING_BROWSER_OAUTH_FLOW_TTL_SECONDS,
@@ -462,7 +526,9 @@ class OauthService:
                 target_flow_id = None
                 can_update_error = False
             if flow is not None and flow.status == "success" and state == flow.state_token:
-                return ManualCallbackResponse(status="success")
+                return ManualCallbackResponse(
+                    status="success", account_id=flow.account_id, email=flow.email, routing_status=flow.routing_status,
+                )
 
         if error:
             message = f"OAuth error: {error}"
@@ -481,10 +547,11 @@ class OauthService:
             tokens = await self._exchange_authorization_code(
                 provider.name, code=code, code_verifier=verifier, state=state
             )
-            await self._persist_tokens(tokens, provider_name=provider.name)
-            await self._set_success(flow.flow_id)
+            await self._persist_browser_flow(flow, tokens)
             asyncio.create_task(self._stop_callback_server_if_idle())
-            return ManualCallbackResponse(status="success")
+            return ManualCallbackResponse(
+                status="success", account_id=flow.account_id, email=flow.email, routing_status=flow.routing_status,
+            )
         except OAuthError as exc:
             await self._set_error(exc.message, flow_id=flow.flow_id)
             return ManualCallbackResponse(status="error", error_message=exc.message)
@@ -553,8 +620,7 @@ class OauthService:
             tokens = await self._exchange_authorization_code(
                 provider.name, code=code, code_verifier=verifier, state=state
             )
-            await self._persist_tokens(tokens, provider_name=provider.name)
-            await self._set_success(flow.flow_id)
+            await self._persist_browser_flow(flow, tokens)
             html = _success_html()
         except OAuthError as exc:
             await self._set_error(exc.message, flow_id=flow.flow_id)
@@ -640,7 +706,9 @@ class OauthService:
             allow_direct_egress=route is None,
         )
 
-    async def _persist_tokens(self, tokens: OAuthTokens, *, provider_name: str = OPENAI_PROVIDER_NAME) -> None:
+    async def _persist_tokens(
+        self, tokens: OAuthTokens, *, provider_name: str = OPENAI_PROVIDER_NAME,
+    ) -> tuple[str, str]:
         provider = get_provider(provider_name)
         metadata = provider.account_metadata_from_id_token(tokens.id_token)
         metadata_plan_type = metadata.plan_type if tokens.id_token else None
@@ -688,20 +756,25 @@ class OauthService:
         if self._repo_factory:
             async with self._repo_factory() as repo:
                 if raw_account_id and workspace_id is None:
-                    await repo.upsert(account, merge_by_email=False, merge_by_chatgpt_identity=True)
+                    saved = await repo.upsert(account, merge_by_email=False, merge_by_chatgpt_identity=True)
                 else:
-                    await repo.upsert_account_slot(account, preserve_unknown_workspace_duplicates=False)
+                    saved = await repo.upsert_account_slot(account, preserve_unknown_workspace_duplicates=False)
+                identity = (saved.id, saved.email)
         else:
             if raw_account_id and workspace_id is None:
-                await self._accounts_repo.upsert(
+                saved = await self._accounts_repo.upsert(
                     account,
                     merge_by_email=False,
                     merge_by_chatgpt_identity=True,
                 )
             else:
-                await self._accounts_repo.upsert_account_slot(account, preserve_unknown_workspace_duplicates=False)
+                saved = await self._accounts_repo.upsert_account_slot(
+                    account, preserve_unknown_workspace_duplicates=False,
+                )
+            identity = (saved.id, saved.email)
 
         await self._invalidate_account_routing_caches()
+        return identity
 
     async def _invalidate_account_routing_caches(self) -> None:
         get_account_selection_cache().invalidate()
@@ -715,6 +788,8 @@ class OauthService:
             flow = self._store.get_flow_locked(flow_id)
             if flow_id is not None and flow is None:
                 return
+            if flow is not None and flow.status == "cancelled":
+                return
             if flow is None:
                 self._store.state.status = "success"
                 self._store.state.error_message = None
@@ -727,6 +802,8 @@ class OauthService:
                 return
             flow = self._store.get_flow_locked(flow_id)
             if flow_id is not None and flow is None:
+                return
+            if flow is not None and flow.status == "cancelled":
                 return
             if flow is None:
                 self._store.state.status = "error"

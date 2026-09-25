@@ -145,7 +145,7 @@ def _fable_scoped_weekly_window(entry: AnthropicLimitEntry | None) -> UsageWindo
 
 
 def _credits_from_extra_usage(extra: AnthropicExtraUsage | None) -> CreditsPayload | None:
-    if extra is None:
+    if extra is None or extra.is_enabled is None:
         return None
     if extra.is_enabled is not True:
         return CreditsPayload(has_credits=False, unlimited=False, balance=None)

@@ -327,22 +327,27 @@ class UsageUpdater:
                 continue
         return refreshed
 
-    async def force_refresh(self, account: Account) -> bool:
+    async def force_refresh(self, account: Account, *, explicit_request: bool = False) -> bool:
         """Refresh one account regardless of cached/fresh usage rows."""
         settings = get_settings()
-        if not settings.usage_refresh_enabled:
+        if not settings.usage_refresh_enabled and not explicit_request:
             return False
         if account.status in (AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED):
             return False
         try:
-            result = await _USAGE_REFRESH_SINGLEFLIGHT.run(
-                account.id,
-                lambda: self._refresh_account(
-                    account,
-                    usage_account_id=account.chatgpt_account_id,
-                ),
-                join_existing=False,
-            )
+            if explicit_request:
+                # The caller owns its DB session and cancellation deadline.
+                # A shielded singleflight task must not outlive that session.
+                result = await self._refresh_account(account, usage_account_id=account.chatgpt_account_id)
+            else:
+                result = await _USAGE_REFRESH_SINGLEFLIGHT.run(
+                    account.id,
+                    lambda: self._refresh_account(
+                        account,
+                        usage_account_id=account.chatgpt_account_id,
+                    ),
+                    join_existing=False,
+                )
             await self._sync_account_from_repo(account)
             if result.fetch_succeeded:
                 _last_successful_refresh[account.id] = utcnow()

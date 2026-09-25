@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+from pydantic import Field
+
+from app.modules.oauth.subscription_usage import SubscriptionRoutingStatus
 from app.modules.shared.schemas import DashboardModel
 
 
 class OauthStartRequest(DashboardModel):
     force_method: str | None = None
     provider: str | None = None
+    subscription_only: bool = False
 
 
 class OauthStartResponse(DashboardModel):
@@ -23,6 +27,9 @@ class OauthStartResponse(DashboardModel):
 class OauthStatusResponse(DashboardModel):
     status: str
     error_message: str | None = None
+    account_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    email: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    routing_status: SubscriptionRoutingStatus | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class OauthCompleteRequest(DashboardModel):
@@ -31,8 +38,15 @@ class OauthCompleteRequest(DashboardModel):
     user_code: str | None = None
 
 
+class OauthCancelRequest(DashboardModel):
+    flow_id: str
+
+
 class OauthCompleteResponse(DashboardModel):
     status: str
+    account_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    email: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    routing_status: SubscriptionRoutingStatus | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ManualCallbackRequest(DashboardModel):
@@ -43,3 +57,6 @@ class ManualCallbackRequest(DashboardModel):
 class ManualCallbackResponse(DashboardModel):
     status: str
     error_message: str | None = None
+    account_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    email: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    routing_status: SubscriptionRoutingStatus | None = Field(default=None, exclude_if=lambda value: value is None)
