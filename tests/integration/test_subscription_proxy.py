@@ -22,10 +22,10 @@ _SUCCESS = b'{"id":"msg_test","content":[{"type":"text","text":"ok"}],"usage":{"
 
 
 class _Response:
-    def __init__(self, status: int = 200, body: bytes = _SUCCESS):
+    def __init__(self, status: int = 200, body: bytes = _SUCCESS, headers: dict[str, str] | None = None):
         self.status = status
         self.body = body
-        self.headers = {"content-type": "application/json"}
+        self.headers = {"content-type": "application/json", **(headers or {})}
         self.content = self
 
     async def read(self) -> bytes:
@@ -226,6 +226,34 @@ async def test_all_auth_rejections_surface_immediately_with_login_hint(async_cli
     assert response.status_code == 403
     assert response.json()["error"]["type"] == "subscription_login_required"
     assert "/login" in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_all_message_rate_limits_remain_retryable_instead_of_becoming_login_required(
+    async_client, monkeypatch,
+):
+    await _account("limited-first")
+    await _account("limited-second")
+    calls = []
+
+    def reject(*args, **kwargs):
+        calls.append(kwargs["headers"]["Authorization"])
+        return _Response(
+            429,
+            b'{"type":"error","error":{"type":"rate_limit_error","message":"Opus is temporarily limited"}}',
+            headers={"retry-after": "37"},
+        )
+
+    monkeypatch.setattr(AnthropicProxyService, "_open_upstream_response", reject)
+    response = await async_client.post("/subscription/v1/messages", json=_BODY)
+
+    assert response.status_code == 429
+    assert response.json()["error"] == {
+        "type": "rate_limit_error",
+        "message": "Opus is temporarily limited",
+    }
+    assert 0 < int(response.headers["retry-after"]) <= 37
+    assert len(calls) == 2
 
 
 @pytest.mark.asyncio

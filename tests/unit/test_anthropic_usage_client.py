@@ -1,12 +1,78 @@
 from __future__ import annotations
 
-from datetime import datetime
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Any
 
 import pytest
 
-from app.core.clients.anthropic_usage import AnthropicOAuthUsagePayload, _usage_payload_from_anthropic
+from app.core.clients import anthropic_usage as anthropic_usage_module
+from app.core.clients.anthropic_usage import (
+    AnthropicOAuthUsagePayload,
+    _usage_payload_from_anthropic,
+    fetch_anthropic_usage,
+)
+from app.core.clients.usage import UsageFetchError
 
 pytestmark = pytest.mark.unit
+
+
+class _StubResponse:
+    def __init__(self, status: int, payload: dict[str, Any], headers: dict[str, str] | None = None) -> None:
+        self.status = status
+        self._payload = payload
+        self.headers = headers or {}
+
+    async def json(self, content_type: str | None = None) -> dict[str, Any]:
+        return self._payload
+
+    async def text(self) -> str:
+        return ""
+
+
+class _StubRequestContext:
+    def __init__(self, client: "_StubRetryClient", retry_options: object) -> None:
+        self._client = client
+        self._retry_options = retry_options
+
+    async def __aenter__(self) -> _StubResponse:
+        attempts = getattr(self._retry_options, "attempts", 1)
+        statuses = set(getattr(self._retry_options, "statuses", set()))
+        response = self._client.responses[-1]
+        for attempt in range(attempts):
+            index = min(self._client.calls, len(self._client.responses) - 1)
+            response = self._client.responses[index]
+            self._client.calls += 1
+            if response.status not in statuses or attempt == attempts - 1:
+                return response
+        return response
+
+    async def __aexit__(self, exc_type, exc, tb) -> bool:
+        return False
+
+
+class _StubRetryClient:
+    def __init__(self, responses: list[_StubResponse]) -> None:
+        self.responses = responses
+        self.calls = 0
+
+    def request(self, *args: object, retry_options: object, **kwargs: object) -> _StubRequestContext:
+        return _StubRequestContext(self, retry_options)
+
+
+@pytest.fixture(autouse=True)
+def _clear_usage_cooldowns():
+    anthropic_usage_module._usage_rate_limit_cooldowns.clear()
+    yield
+    anthropic_usage_module._usage_rate_limit_cooldowns.clear()
+
+
+def _install_retry_client(monkeypatch: pytest.MonkeyPatch, client: _StubRetryClient) -> None:
+    @asynccontextmanager
+    async def lease():
+        yield client
+
+    monkeypatch.setattr(anthropic_usage_module, "lease_retry_client", lease)
 
 
 def test_anthropic_usage_maps_top_model_session_and_week_windows_only() -> None:
@@ -228,3 +294,126 @@ def test_anthropic_usage_extra_usage_balance_never_goes_negative() -> None:
     assert usage.credits.has_credits is True
     assert usage.credits.balance is not None
     assert float(usage.credits.balance) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_anthropic_usage_429_is_not_retried_and_cools_same_credential(monkeypatch) -> None:
+    client = _StubRetryClient(
+        [_StubResponse(429, {"error": {"message": "Rate limited"}}, {"Retry-After": "120"})]
+    )
+    _install_retry_client(monkeypatch, client)
+
+    with pytest.raises(UsageFetchError) as first:
+        await fetch_anthropic_usage(access_token="old-token", max_retries=2)
+    with pytest.raises(UsageFetchError) as cooled:
+        await fetch_anthropic_usage(access_token="old-token", max_retries=2)
+
+    assert first.value.status_code == 429
+    assert cooled.value.status_code == 429
+    assert client.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_anthropic_usage_rotated_credential_does_not_inherit_cooldown(monkeypatch) -> None:
+    client = _StubRetryClient(
+        [
+            _StubResponse(429, {"error": {"message": "Rate limited"}}),
+            _StubResponse(
+                200,
+                {
+                    "five_hour": {"utilization": 1.0},
+                    "extra_usage": {"is_enabled": False},
+                },
+            ),
+        ]
+    )
+    _install_retry_client(monkeypatch, client)
+
+    with pytest.raises(UsageFetchError):
+        await fetch_anthropic_usage(access_token="old-token", max_retries=2)
+    payload = await fetch_anthropic_usage(access_token="rotated-token", max_retries=2)
+
+    assert client.calls == 2
+    assert payload.credits is not None
+    assert payload.credits.has_credits is False
+
+
+@pytest.mark.asyncio
+async def test_anthropic_usage_retries_same_credential_after_cooldown_expires(monkeypatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(anthropic_usage_module.time, "monotonic", lambda: now)
+    client = _StubRetryClient(
+        [
+            _StubResponse(429, {"error": {"message": "Rate limited"}}, {"Retry-After": "60"}),
+            _StubResponse(200, {"five_hour": {"utilization": 4.0}}),
+        ]
+    )
+    _install_retry_client(monkeypatch, client)
+
+    with pytest.raises(UsageFetchError):
+        await fetch_anthropic_usage(access_token="expiring-token", max_retries=2)
+    now = 161.0
+    payload = await fetch_anthropic_usage(access_token="expiring-token", max_retries=2)
+
+    assert client.calls == 2
+    assert payload.rate_limit is not None
+    assert payload.rate_limit.primary_window is not None
+    assert payload.rate_limit.primary_window.used_percent == 4.0
+
+
+@pytest.mark.asyncio
+async def test_anthropic_usage_preserves_non_429_retries(monkeypatch) -> None:
+    client = _StubRetryClient(
+        [
+            _StubResponse(503, {"error": {"message": "Busy"}}),
+            _StubResponse(200, {"five_hour": {"utilization": 2.0}}),
+        ]
+    )
+    _install_retry_client(monkeypatch, client)
+
+    payload = await fetch_anthropic_usage(access_token="retry-token", max_retries=1)
+
+    assert client.calls == 2
+    assert payload.rate_limit is not None
+    assert payload.rate_limit.primary_window is not None
+    assert payload.rate_limit.primary_window.used_percent == 2.0
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("45", 45.0),
+        ("Wed, 30 Sep 2026 19:05:00 GMT", 300.0),
+        ("Wed, 30 Sep 2026 18:55:00 GMT", 300.0),
+        ("0", 300.0),
+        ("nan", 300.0),
+        ("inf", 300.0),
+        ("-1", 300.0),
+        ("not-a-date", 300.0),
+        (None, 300.0),
+    ],
+)
+def test_anthropic_usage_retry_after_seconds(value, expected) -> None:
+    now = datetime(2026, 9, 30, 19, 0, tzinfo=timezone.utc)
+
+    assert anthropic_usage_module._retry_after_seconds(value, now=now) == expected
+
+
+def test_anthropic_usage_cooldown_prunes_expired_rotated_credentials(monkeypatch) -> None:
+    monkeypatch.setattr(anthropic_usage_module.time, "monotonic", lambda: 100.0)
+    anthropic_usage_module._usage_rate_limit_cooldowns.update({"expired": 99.0, "active": 101.0})
+
+    anthropic_usage_module._prune_usage_rate_limit_cooldowns()
+
+    assert anthropic_usage_module._usage_rate_limit_cooldowns == {"active": 101.0}
+
+
+@pytest.mark.asyncio
+async def test_successful_anthropic_usage_response_clears_existing_cooldown() -> None:
+    credential_key = anthropic_usage_module._credential_key("success-token")
+    anthropic_usage_module._usage_rate_limit_cooldowns[credential_key] = float("inf")
+    response = _StubResponse(200, {"five_hour": {"utilization": 3.0}})
+
+    await anthropic_usage_module._usage_payload_or_raise(response, credential_key=credential_key)
+
+    assert credential_key not in anthropic_usage_module._usage_rate_limit_cooldowns

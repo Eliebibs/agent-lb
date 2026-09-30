@@ -269,6 +269,7 @@ class AnthropicProxyService:
             last_account: Account | None = None
             last_error_status: int | None = None
             last_error_message: str | None = None
+            last_error_retry_at: int | None = None
             streamed_bytes = False
             account_override = first_account
             pending_wait_error = initial_wait_error
@@ -279,6 +280,7 @@ class AnthropicProxyService:
                     selected_account_ids.clear()
                     last_error_status = None
                     last_error_message = None
+                    last_error_retry_at = None
                 try:
                     # _MAX_SELECTION_ATTEMPTS bounds one wake; every hold
                     # re-arms the full budget once the pool may have reset.
@@ -322,6 +324,7 @@ class AnthropicProxyService:
                             )
                             last_error_status = exc.status_code
                             last_error_message = exc.message
+                            last_error_retry_at = None
                             continue
                         headers = _build_anthropic_headers(
                             inbound_headers,
@@ -357,13 +360,15 @@ class AnthropicProxyService:
                                     )
                                     last_error_status = resp.status
                                     last_error_message = error_message
+                                    last_error_retry_at = None
                                     continue
                                 if resp.status == 429:
                                     error_message = await _read_error_message(resp)
+                                    rate_limit_error = _rate_limit_error_from_response(resp, error_message)
                                     await self._record_quota_cooldown(
                                         account,
                                         quota_key=quota_key,
-                                        error=_rate_limit_error_from_response(resp, error_message),
+                                        error=rate_limit_error,
                                     )
                                     await self._persist_request_log(
                                         account=account,
@@ -381,6 +386,7 @@ class AnthropicProxyService:
                                     )
                                     last_error_status = resp.status
                                     last_error_message = error_message
+                                    last_error_retry_at = _reset_at_from_rate_limit_error(rate_limit_error)
                                     continue
                                 if resp.status == 529:
                                     # Transient upstream overload: another
@@ -406,6 +412,7 @@ class AnthropicProxyService:
                                     )
                                     last_error_status = resp.status
                                     last_error_message = error_message
+                                    last_error_retry_at = None
                                     if attempt + 1 < max_attempts:
                                         await _OVERLOADED_RETRY_SLEEP(_overloaded_backoff_seconds(attempt))
                                     continue
@@ -511,6 +518,17 @@ class AnthropicProxyService:
                             last_error_message or "Upstream overloaded",
                             code="overloaded_error",
                         ) from exc
+                    if last_error_status == 429 and exc.code == "subscription_login_required":
+                        # The strict selector reports login_required when every
+                        # candidate tried by this request has been excluded. If
+                        # the last real upstream result was a 429, those
+                        # exclusions are quota evidence, not an auth failure.
+                        raise AnthropicProxyError(
+                            429,
+                            last_error_message or "Anthropic rate limit exceeded",
+                            code=_quota_cooldown_code(provider_name),
+                            retry_at=last_error_retry_at,
+                        ) from exc
                     raise
 
                 message = last_error_message or f"No available {_provider_label(provider_name)} accounts"
@@ -526,13 +544,17 @@ class AnthropicProxyService:
                 # local pool problem: surface the vendor-native type so
                 # clients apply their own overload retry policy.
                 exhausted_code = (
-                    "overloaded_error" if last_error_status == 529 else _no_available_accounts_code(provider_name)
+                    "overloaded_error"
+                    if last_error_status == 529
+                    else _quota_cooldown_code(provider_name)
+                    if last_error_status == 429
+                    else _no_available_accounts_code(provider_name)
                 )
                 exhausted_error = AnthropicProxyError(
                     last_error_status or 503,
                     message,
                     code=exhausted_code,
-                    retry_at=eligibility.next_reset_at,
+                    retry_at=last_error_retry_at or eligibility.next_reset_at,
                 )
                 if _pool_wait_should_hold(exhausted_error, wait_enabled=wait_enabled, deadline=wait_deadline):
                     pending_wait_error = exhausted_error
@@ -546,7 +568,7 @@ class AnthropicProxyService:
                     model=payload.model,
                     started_at=started_at,
                     status="error",
-                    error_code=_no_available_accounts_code(provider_name),
+                    error_code=exhausted_code,
                     error_message=message,
                     api_key=api_key,
                     session_id=session_id,

@@ -285,6 +285,7 @@ class Settings(BaseSettings):
     usage_fetch_max_retries: int = 2
     usage_refresh_enabled: bool = True
     usage_refresh_interval_seconds: int = Field(default=60, gt=0)
+    anthropic_usage_refresh_interval_seconds: int = Field(default=300, gt=0)
     reset_credit_auto_redeem_enabled: bool = True
     reset_credit_auto_redeem_interval_seconds: int = Field(default=60, gt=0)
     reset_credit_auto_redeem_cooldown_seconds: int = Field(default=900, ge=0)

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
-from datetime import datetime
+import math
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urljoin
 
@@ -10,7 +14,13 @@ import aiohttp
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.core.clients.http import lease_retry_client
-from app.core.clients.usage import UsageFetchError, _extract_error_code, _extract_error_message, _retry_options
+from app.core.clients.usage import (
+    RETRYABLE_STATUS,
+    UsageFetchError,
+    _extract_error_code,
+    _extract_error_message,
+    _retry_options,
+)
 from app.core.config.settings import get_settings
 from app.core.usage.models import CreditsPayload, RateLimitPayload, UsagePayload, UsageWindow
 from app.core.utils.request_id import get_request_id
@@ -19,6 +29,8 @@ logger = logging.getLogger(__name__)
 
 _FIVE_HOUR_SECONDS = 5 * 60 * 60
 _SEVEN_DAY_SECONDS = 7 * 24 * 60 * 60
+_RATE_LIMIT_FALLBACK_SECONDS = 300.0
+_usage_rate_limit_cooldowns: dict[str, float] = {}
 
 
 class AnthropicUsageWindow(BaseModel):
@@ -90,12 +102,14 @@ async def fetch_anthropic_usage(
     timeout = aiohttp.ClientTimeout(total=timeout_seconds or settings.usage_fetch_timeout_seconds)
     retries = max_retries if max_retries is not None else settings.usage_fetch_max_retries
     headers = _anthropic_usage_headers(access_token)
-    retry_options = _retry_options(retries + 1)
+    credential_key = _credential_key(access_token)
+    _raise_if_usage_rate_limited(credential_key)
+    retry_options = _retry_options(retries + 1, statuses=RETRYABLE_STATUS - {429})
 
     try:
         if client is not None:
             async with client.get(url, headers=headers, timeout=timeout) as resp:
-                return await _usage_payload_or_raise(resp)
+                return await _usage_payload_or_raise(resp, credential_key=credential_key)
         async with lease_retry_client() as retry_client:
             async with retry_client.request(
                 "GET",
@@ -104,7 +118,7 @@ async def fetch_anthropic_usage(
                 timeout=timeout,
                 retry_options=retry_options,
             ) as resp:
-                return await _usage_payload_or_raise(resp)
+                return await _usage_payload_or_raise(resp, credential_key=credential_key)
     except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
         logger.warning("Anthropic usage fetch error request_id=%s error=%s", get_request_id(), exc)
         raise UsageFetchError(0, f"Anthropic usage fetch failed: {exc}") from exc
@@ -210,9 +224,18 @@ async def _safe_json(resp: aiohttp.ClientResponse) -> dict[str, Any]:
     return data if isinstance(data, dict) else {"error": {"message": str(data)}}
 
 
-async def _usage_payload_or_raise(resp: aiohttp.ClientResponse) -> UsagePayload:
+async def _usage_payload_or_raise(
+    resp: aiohttp.ClientResponse,
+    *,
+    credential_key: str,
+) -> UsagePayload:
     data = await _safe_json(resp)
     if resp.status >= 400:
+        if resp.status == 429:
+            _mark_usage_rate_limited(
+                credential_key,
+                retry_after=resp.headers.get("Retry-After"),
+            )
         code = _extract_error_code(data)
         message = _extract_error_message(data) or f"Anthropic usage fetch failed ({resp.status})"
         logger.warning(
@@ -228,4 +251,56 @@ async def _usage_payload_or_raise(resp: aiohttp.ClientResponse) -> UsagePayload:
     except ValidationError as exc:
         logger.warning("Anthropic usage fetch invalid payload request_id=%s", get_request_id())
         raise UsageFetchError(502, "Invalid Anthropic usage payload") from exc
+    _usage_rate_limit_cooldowns.pop(credential_key, None)
     return _usage_payload_from_anthropic(payload)
+
+
+def _credential_key(access_token: str) -> str:
+    return hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+
+
+def _raise_if_usage_rate_limited(credential_key: str) -> None:
+    _prune_usage_rate_limit_cooldowns()
+    expires_at = _usage_rate_limit_cooldowns.get(credential_key)
+    if expires_at is None:
+        return
+    remaining = expires_at - time.monotonic()
+    if remaining <= 0:
+        _usage_rate_limit_cooldowns.pop(credential_key, None)
+        return
+    raise UsageFetchError(429, f"Anthropic usage refresh cooling down for {remaining:.0f} seconds")
+
+
+def _mark_usage_rate_limited(credential_key: str, *, retry_after: str | None) -> None:
+    delay = _retry_after_seconds(retry_after)
+    _usage_rate_limit_cooldowns[credential_key] = time.monotonic() + delay
+
+
+def _retry_after_seconds(value: str | None, *, now: datetime | None = None) -> float:
+    if value:
+        normalized = value.strip()
+        try:
+            seconds = float(normalized)
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(normalized)
+            except (TypeError, ValueError, OverflowError):
+                pass
+            else:
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                current = now or datetime.now(timezone.utc)
+                seconds = (retry_at - current).total_seconds()
+                if seconds > 0:
+                    return seconds
+        else:
+            if math.isfinite(seconds) and seconds > 0:
+                return seconds
+    return _RATE_LIMIT_FALLBACK_SECONDS
+
+
+def _prune_usage_rate_limit_cooldowns() -> None:
+    now = time.monotonic()
+    expired = [key for key, expires_at in _usage_rate_limit_cooldowns.items() if expires_at <= now]
+    for key in expired:
+        _usage_rate_limit_cooldowns.pop(key, None)

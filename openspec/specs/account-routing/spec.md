@@ -6,6 +6,7 @@ relative-availability scoring, dashboard tuning, and privacy-preserving routing
 diagnostics.
 
 ## Requirements
+
 ### Requirement: Relative availability routing
 The proxy account selector SHALL support a `relative_availability` routing strategy. The strategy SHALL evaluate only accounts that have passed the existing eligibility, health-tier, model-plan, quota, cooldown, circuit-breaker, and budget-safety gates. For each candidate, it SHALL compute a raw score from remaining secondary-window credits divided by seconds until the secondary-window reset, using bounded fallbacks for unknown or near-immediate reset times, and SHALL select from the highest weighted candidates according to the configured power and top-K cutoff.
 
@@ -169,3 +170,27 @@ When `AGENT_LB_ANTHROPIC_ROUTE_TO_EXTRA_USAGE` is true and no subscription-cover
 - **AND** an account reports finite credits enabled with a zero or unknown remaining balance
 - **WHEN** an Anthropic request is routed
 - **THEN** agent-lb does not select that account as a paid fallback
+
+### Requirement: Strict subscription failures preserve upstream classification
+
+The strict Claude subscription route MUST classify terminal candidate
+exhaustion from the last real upstream result. When every attempted candidate
+is rejected for quota, it MUST return a retryable rate-limit response and MUST
+NOT describe the failure as an authentication problem. When every attempted
+candidate is rejected for authentication, it MUST retain the guarded
+`subscription_login_required` response.
+
+#### Scenario: Every strict candidate is rate limited
+
+- **GIVEN** multiple safe Claude subscription candidates
+- **WHEN** every attempted candidate returns upstream `429`
+- **THEN** the strict Messages route returns `429` with rate-limit semantics
+- **AND** it preserves bounded retry metadata when available
+- **AND** it does not tell the client to log in
+
+#### Scenario: Every strict candidate rejects authentication
+
+- **GIVEN** one or more safe Claude subscription candidates
+- **WHEN** every attempted candidate returns upstream `401` or `403`
+- **THEN** the strict route returns `403 subscription_login_required`
+- **AND** it tells the operator to reconnect through Sage Control

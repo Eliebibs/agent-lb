@@ -260,7 +260,6 @@ class UsageUpdater:
 
         refreshed = False
         now = utcnow()
-        interval = settings.usage_refresh_interval_seconds
         _prune_usage_refresh_auth_cooldowns()
         for account in accounts:
             if account.provider not in _USAGE_REFRESH_PROVIDERS:
@@ -269,6 +268,11 @@ class UsageUpdater:
                 continue
             if _is_usage_refresh_in_cooldown(account.id):
                 continue
+            interval = (
+                settings.anthropic_usage_refresh_interval_seconds
+                if account.provider == ANTHROPIC_PROVIDER_NAME
+                else settings.usage_refresh_interval_seconds
+            )
             latest = await self._freshness_usage_entry(account, latest_usage.get(account.id))
             bypass_freshness = _quota_recovery_should_bypass_freshness(account, latest=latest)
             if not bypass_freshness and _latest_usage_is_fresh(latest, now=now, interval_seconds=interval):

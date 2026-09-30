@@ -4,7 +4,7 @@ import asyncio
 import time
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -763,6 +763,81 @@ async def test_usage_updater_refreshes_openai_and_anthropic_accounts(monkeypatch
     assert entries_by_account[("acc_anthropic_usage", "primary")].window_minutes == 300
     assert entries_by_account[("acc_anthropic_usage", "secondary")].used_percent == 30.0
     assert entries_by_account[("acc_anthropic_usage", "secondary")].window_minutes == 10080
+
+
+@pytest.mark.asyncio
+async def test_usage_updater_uses_anthropic_specific_freshness_interval(monkeypatch) -> None:
+    monkeypatch.setenv("AGENT_LB_USAGE_REFRESH_ENABLED", "true")
+    from app.core.config.settings import get_settings
+
+    get_settings.cache_clear()
+    openai_calls = 0
+    anthropic_calls = 0
+
+    async def stub_fetch_usage(**_: Any) -> UsagePayload:
+        nonlocal openai_calls
+        openai_calls += 1
+        return UsagePayload.model_validate({})
+
+    async def stub_fetch_anthropic_usage(**_: Any) -> UsagePayload:
+        nonlocal anthropic_calls
+        anthropic_calls += 1
+        return UsagePayload.model_validate({})
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage)
+    monkeypatch.setattr("app.modules.usage.updater.fetch_anthropic_usage", stub_fetch_anthropic_usage)
+
+    usage_repo = StubUsageRepository()
+    updater = UsageUpdater(usage_repo, accounts_repo=None)
+    openai_account = _make_account("acc_openai_cadence", "workspace_openai_cadence")
+    anthropic_account = _make_account(
+        "acc_anthropic_cadence",
+        "workspace_anthropic_cadence",
+        provider="anthropic",
+    )
+    recorded_at = datetime.now(tz=timezone.utc).replace(tzinfo=None) - timedelta(seconds=120)
+    for account in (openai_account, anthropic_account):
+        await usage_repo.add_entry(
+            account.id,
+            1.0,
+            provider=account.provider,
+            recorded_at=recorded_at,
+            window="primary",
+        )
+    latest = {
+        account.id: await usage_repo.latest_entry_for_account(account.id, window="primary")
+        for account in (openai_account, anthropic_account)
+    }
+
+    await updater.refresh_accounts([openai_account, anthropic_account], latest_usage=latest)
+
+    assert openai_calls == 1
+    assert anthropic_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_anthropic_usage_429_does_not_change_account_status(monkeypatch) -> None:
+    monkeypatch.setenv("AGENT_LB_USAGE_REFRESH_ENABLED", "true")
+    from app.core.clients.usage import UsageFetchError
+    from app.core.config.settings import get_settings
+
+    get_settings.cache_clear()
+
+    async def stub_fetch_anthropic_usage(**_: Any) -> UsagePayload:
+        raise UsageFetchError(429, "Rate limited")
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_anthropic_usage", stub_fetch_anthropic_usage)
+    usage_repo = StubUsageRepository()
+    accounts_repo = StubAccountsRepository()
+    updater = UsageUpdater(usage_repo, accounts_repo=accounts_repo)
+    account = _make_account("acc_anthropic_429", "workspace_anthropic_429", provider="anthropic")
+    accounts_repo.accounts_by_id[account.id] = account
+
+    await updater.refresh_accounts([account], latest_usage={})
+
+    assert account.status == AccountStatus.ACTIVE
+    assert accounts_repo.status_updates == []
+    assert usage_repo.entries == []
 
 
 @pytest.mark.asyncio

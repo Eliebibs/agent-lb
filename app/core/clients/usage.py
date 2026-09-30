@@ -257,13 +257,13 @@ def _extract_error_code(payload: JsonObject) -> str | None:
     return None
 
 
-def _retry_options(attempts: int) -> ExponentialRetry:
+def _retry_options(attempts: int, *, statuses: set[int] | None = None) -> ExponentialRetry:
     return ExponentialRetry(
         attempts=attempts,
         start_timeout=RETRY_START_TIMEOUT,
         max_timeout=RETRY_MAX_TIMEOUT,
         factor=2.0,
-        statuses=RETRYABLE_STATUS,
+        statuses=RETRYABLE_STATUS if statuses is None else statuses,
         exceptions={aiohttp.ClientError, asyncio.TimeoutError},
         retry_all_server_errors=False,
     )

@@ -44,6 +44,7 @@ def test_settings_multi_replica_defaults():
     assert settings.proxy_refresh_failure_cooldown_seconds == 5.0
     assert settings.conversation_archive_queue_max_bytes == 256 * 1024 * 1024
     assert settings.usage_refresh_auth_failure_cooldown_seconds == 300.0
+    assert settings.anthropic_usage_refresh_interval_seconds == 300
     assert settings.otel_enabled is False
     assert settings.otel_exporter_endpoint == ""
     assert settings.shutdown_drain_timeout_seconds == 30
