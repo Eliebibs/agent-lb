@@ -2420,6 +2420,7 @@ async def test_all_active_fable_scoped_exhaustions_return_earliest_reset(
     assert eligibility.account_ids == []
     assert eligibility.blocked_count == 2
     assert eligibility.next_reset_at == earliest_reset
+    assert eligibility.effective_blocking_quota_key == "anthropic_fable_scoped_weekly"
     assert eligibility.paid_fallback_account_ids == frozenset()
 
     upstream_calls: list[str] = []
@@ -2448,7 +2449,70 @@ async def test_all_active_fable_scoped_exhaustions_return_earliest_reset(
 
     assert response.status_code == 429
     assert response.headers["anthropic-ratelimit-unified-reset"] == str(earliest_reset)
+    message = response.json()["error"]["message"]
+    assert "quota 'anthropic_fable_scoped_weekly'" in message
+    assert "quota 'anthropic_top_thinking'" not in message
     assert upstream_calls == []
+
+
+@pytest.mark.asyncio
+async def test_mixed_fable_and_base_quota_blocks_report_request_quota(async_client):
+    now = utcnow()
+    reset_at = int((now + timedelta(hours=2)).replace(tzinfo=timezone.utc).timestamp())
+
+    await _insert_account(
+        account_id="anthropic-fable-scoped-blocked",
+        provider="anthropic",
+        access_token="anthropic-access-fable-scoped-blocked",
+        email="fable-scoped-blocked@example.com",
+    )
+    await _insert_primary_usage(account_id="anthropic-fable-scoped-blocked", used_percent=10.0)
+    await _insert_weekly_usage(account_id="anthropic-fable-scoped-blocked", used_percent=10.0)
+    await _insert_fable_scoped_weekly(
+        account_id="anthropic-fable-scoped-blocked",
+        used_percent=100.0,
+        reset_at=reset_at,
+    )
+
+    await _insert_account(
+        account_id="anthropic-primary-blocked",
+        provider="anthropic",
+        access_token="anthropic-access-primary-blocked",
+        email="primary-blocked@example.com",
+    )
+    await _insert_primary_usage(
+        account_id="anthropic-primary-blocked",
+        used_percent=100.0,
+        reset_at=reset_at,
+    )
+    await _insert_weekly_usage(account_id="anthropic-primary-blocked", used_percent=10.0)
+
+    eligibility = await anthropic_proxy_module.AnthropicProxyService(
+        _proxy_repo_context
+    )._provider_quota_eligibility(
+        "anthropic",
+        "anthropic_top_thinking",
+        model="claude-fable-5",
+    )
+    assert eligibility.account_ids == []
+    assert eligibility.blocked_count == 2
+    assert eligibility.effective_blocking_quota_key is None
+
+    response = await async_client.post(
+        "/v1/messages",
+        json={
+            "model": "claude-fable-5",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hello"}],
+            "thinking": {"type": "adaptive"},
+        },
+        headers={"anthropic-beta": "oauth-2025-04-20"},
+    )
+
+    assert response.status_code == 429
+    message = response.json()["error"]["message"]
+    assert "quota 'anthropic_top_thinking'" in message
+    assert "quota 'anthropic_fable_scoped_weekly'" not in message
 
 
 @pytest.mark.asyncio

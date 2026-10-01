@@ -153,6 +153,9 @@ class _AnthropicQuotaEligibility:
     account_ids: list[str]
     blocked_count: int = 0
     next_reset_at: int | None = None
+    # The quota that solely explains a terminal no-route result when it is
+    # narrower than the request's base quota family.
+    effective_blocking_quota_key: str | None = None
     # Exact IDs allowed to bypass a persisted primary-window RATE_LIMITED
     # status for this request. This is intentionally narrower than account_ids:
     # only the paid last-resort branch may populate it.
@@ -726,6 +729,7 @@ class AnthropicProxyService:
                 code="subscription_login_required",
             )
         if not eligibility.account_ids and eligibility.blocked_count > 0:
+            blocking_quota_key = eligibility.effective_blocking_quota_key or quota_key
             reset_suffix = (
                 f" Reset at {datetime.fromtimestamp(eligibility.next_reset_at).isoformat()}."
                 if eligibility.next_reset_at is not None
@@ -735,7 +739,7 @@ class AnthropicProxyService:
                 429,
                 (
                     f"All {_provider_label(provider_name)} accounts are cooling down "
-                    f"for quota '{quota_key}'.{reset_suffix}"
+                    f"for quota '{blocking_quota_key}'.{reset_suffix}"
                 ),
                 code=_quota_cooldown_code(provider_name),
                 retry_at=eligibility.next_reset_at,
@@ -1271,10 +1275,13 @@ class AnthropicProxyService:
                 if _is_over_fable_threshold(account_id)
             )
 
+        effective_blocking_quota_key: str | None = None
         if not eligible_account_ids and hard_excluded_fable_account_ids:
             # Hard Fable exclusions remain outside model scope and therefore
             # outside paid-pool exhaustion. They still explain a terminal
             # no-route result and contribute their earliest known reset.
+            if blocked_count == 0:
+                effective_blocking_quota_key = "anthropic_fable_scoped_weekly"
             blocked_count += len(hard_excluded_fable_account_ids)
             blocked_reset_by_account_id.update(hard_excluded_fable_reset_by_account_id)
 
@@ -1282,6 +1289,7 @@ class AnthropicProxyService:
             account_ids=eligible_account_ids,
             blocked_count=blocked_count,
             next_reset_at=min(blocked_reset_by_account_id.values()) if blocked_reset_by_account_id else None,
+            effective_blocking_quota_key=effective_blocking_quota_key,
             paid_fallback_account_ids=paid_fallback_account_ids,
             burn_first_account_ids=burn_first_account_ids,
         )
